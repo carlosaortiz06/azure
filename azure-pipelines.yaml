@@ -1,0 +1,210 @@
+trigger:
+- develop
+
+pool:
+  name: 'MyagentUbuntu'
+
+variables:
+  - group: Docker
+  - name: imageName
+    value: 'prueba-backend'
+  - name: azureServiceConnection
+    value: 'aks-service-conection'  
+  - name: aksClusterName
+    value: 'myAKSCluster'
+  - name: resourceGroup
+    value: 'myResourceGroup'
+
+
+steps:
+
+- script: |
+    echo "=== Iniciando rotación de logs en VM ==="
+    TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+    ARCHIVE_DIR="/var/log/rotated"
+    OUTPUT_DIR="$(Build.ArtifactStagingDirectory)/logs"
+    ZIP_FILE="logs_$TIMESTAMP.zip"
+    LOGS=(
+      "/var/log/syslog"
+      "/var/log/auth.log"
+    )
+
+    sudo mkdir -p $ARCHIVE_DIR
+
+    for LOG in "${LOGS[@]}"; do
+      if [ -f "$LOG" ]; then
+        BASENAME=$(basename "$LOG")
+        echo "Rotando $BASENAME..."
+        sudo cp "$LOG" "$ARCHIVE_DIR/${BASENAME}_$TIMESTAMP"
+        sudo sh -c ": > $LOG"
+        sudo gzip "$ARCHIVE_DIR/${BASENAME}_$TIMESTAMP"
+      else
+        echo "⚠ Log no encontrado: $LOG"
+      fi
+    done
+
+    echo "✔ Rotación de logs completada."
+  displayName: 'Rotate and  VM Logs'
+
+- task: PublishBuildArtifacts@1
+  inputs:
+    pathToPublish: '$(Build.ArtifactStagingDirectory)/logs'
+    artifactName: 'rotated-logs'
+    publishLocation: 'Container'
+
+
+- script: |
+    echo "Checking if Java 17 is installed..."
+    if type -p javac >/dev/null && javac -version 2>&1 | grep -q "17."; then
+      echo "Java 17 is already installed."
+    else
+      echo "Updating package lists..."
+      sudo apt update
+
+      echo "Installing OpenJDK 17..."
+      sudo apt install -y openjdk-17-jdk
+    fi
+
+    echo "Getting JAVA_HOME path..."
+    JDK_PATH=$(dirname $(dirname $(readlink -f $(which javac))))
+    echo "Found JDK at: $JDK_PATH"
+
+    # Set Azure DevOps variable
+    echo "##vso[task.setvariable variable=JAVA_HOME_17_X64]$JDK_PATH"
+
+    # Export JAVA_HOME and update PATH for this script run
+    export JAVA_HOME=$JDK_PATH
+    export PATH=$JAVA_HOME/bin:$PATH
+
+    echo "JAVA_HOME set to $JAVA_HOME"
+    java -version
+    javac -version
+  displayName: 'Install and configure OpenJDK 17'
+
+   
+- task: Maven@3
+  inputs:
+    mavenPomFile: 'prueba-backend/pom.xml'
+    goals: 'clean install'
+    options: '-Dmaven.test.skip=true'
+    javaHomeOption: 'Path'
+    jdkDirectory: '/usr/lib/jvm/java-17-openjdk-amd64'
+    publishJUnitResults: false
+
+
+- task: PublishTestResults@2
+  inputs:
+    testResultsFiles: '**/surefire-reports/TEST-*.xml'
+    testResultsFormat: 'JUnit'
+    mergeTestResults: true
+  condition: succeededOrFailed()
+
+- script: |
+    sudo apt update
+    sudo apt install -y \
+      ca-certificates \
+      curl \
+      gnupg \
+      lsb-release
+
+    sudo mkdir -p /etc/apt/keyrings
+    curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+
+    echo \
+      "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu \
+      $(lsb_release -cs) stable" | \
+      sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+    sudo apt update
+    sudo apt install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+
+    sudo usermod -aG docker $(whoami)
+    echo "Docker installed successfully."
+    docker --version
+  displayName: 'Install Docker on agent'
+
+- script: |
+    sudo docker build -t $(DOCKERHUB_USERNAME)/$(imageName):latest prueba-backend
+  displayName: 'Build Docker Image'
+
+- script: |
+    echo "$DOCKERHUB_PASSWORD" | sudo docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+  displayName: 'Docker Login'
+  env:
+    DOCKERHUB_USERNAME: $(DOCKERHUB_USERNAME)
+    DOCKERHUB_PASSWORD: $(DOCKERHUB_PASSWORD)
+
+
+- script: |
+    sudo docker push $(DOCKERHUB_USERNAME)/$(imageName):latest
+  displayName: 'Push Docker Image'
+
+
+- script: |
+    curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash
+  displayName: 'Install Azure CLI'
+
+- task: AzureCLI@2
+  inputs:
+    azureSubscription: $(azureServiceConnection)
+    scriptType: bash
+    scriptLocation: inlineScript
+    inlineScript: |
+      set -e
+
+      echo "Autenticando con AKS..."
+      az aks get-credentials --name $(aksClusterName) --resource-group $(resourceGroup) --overwrite-existing
+
+      # Verificar el directorio de trabajo actual
+      echo "Directorio de trabajo actual:"
+      pwd
+
+      #Que archivos hay?
+
+      ls -la
+
+      echo "Eliminando el deployment 'prueba-backend' si existe..."
+      kubectl delete deployment prueba-backend --ignore-not-found=true
+
+      cd prueba-backend/     
+      cd k8s/
+      # Validar los manifiestos YAML sin aplicarlos
+      echo "Validando los manifiestos YAML..."
+      
+      kubectl apply -f . --dry-run=client
+      # Crear los recursos desde los manifiestos YAML
+      echo "Creando recursos desde los manifiestos YAML..."
+      kubectl apply -f .
+
+      # Reiniciar el deployment para aplicar cambios forzados
+      echo "Reiniciando el deployment 'prueba-backend'..."
+      kubectl rollout restart deployment prueba-backend
+
+      echo "Esperando unos segundos para que los pods inicien..."
+      sleep 15
+
+      echo "Verificando si hay pods en estado CrashLoopBackOff..."
+      kubectl get pods --all-namespaces -o json | jq -r '
+        .items[] 
+        | select(.status.containerStatuses[]?.state.waiting?.reason == "CrashLoopBackOff") 
+        | "\(.metadata.namespace)/\(.metadata.name)"' > crashed_pods.txt
+
+      if [ -s crashed_pods.txt ]; then
+        echo "Se encontraron pods en estado CrashLoopBackOff:"
+        cat crashed_pods.txt
+        exit 1
+      else
+        echo "No se encontraron pods en estado CrashLoopBackOff."
+      fi
+
+  displayName: 'Deploy to AKS con control de errores'
+
+
+
+ 
+
+
+
+
+
+

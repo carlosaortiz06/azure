@@ -1,0 +1,31 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prueba-backend
+  labels:
+    app: prueba-backend
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: prueba-backend
+  template:
+    metadata:
+      labels:
+        app: prueba-backend
+    spec:
+      containers:
+        - name: prueba-backend
+          image: carlos1003236133/prueba-backend:latest
+          ports:
+            - containerPort: 8080
+          env:
+            - name: BACKEND_URL
+              value: "http://4.157.44.187/api/hello" 
+          resources:
+            requests:
+              memory: "128Mi"
+              cpu: "250m"
+            limits:
+              memory: "256Mi"
+              cpu: "500m"

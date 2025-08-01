@@ -1,0 +1,30 @@
+version: 1
+frontend:
+  phases:
+    preBuild:
+      commands:
+        # Cambiar al directorio del frontend
+        - cd prueba-frontend
+        # Instalar Chrome (para ChromeHeadless)
+        - apt-get update -y
+        - apt-get install -y google-chrome-stable
+        # Configurar la variable de entorno CHROME_BIN
+        - export CHROME_BIN=/usr/bin/google-chrome
+        # Instalar dependencias
+        - npm install
+
+    build:
+      commands:
+        # Ejecutar pruebas en modo headless con Chrome
+        - npm run test -- --watch=false --browsers=ChromeHeadless
+        # Construir la aplicación Angular en producción
+        - npm run build -- --configuration production
+
+  artifacts:
+    baseDirectory: prueba-frontend/dist/prueba-frontend/browser  # Directorio donde están los archivos generados
+    files:
+      - '**/*'  # Incluir todos los archivos generados
+
+  cache:
+    paths:
+      - prueba-frontend/node_modules/**/*  # Caché para dependencias
